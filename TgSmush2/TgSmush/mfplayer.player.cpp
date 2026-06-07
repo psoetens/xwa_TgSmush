@@ -151,9 +151,9 @@ STDMETHODIMP SampleGrabberCB::OnProcessSample(REFGUID guidMajorMediaType, DWORD 
 
 	int length = dwSampleSize / 2;
 
-	if (s_colors.capacity() < length * 4)
+	if ((int)s_colors.size() < length * 4)
 	{
-		s_colors.reserve(length * 4);
+		s_colors.resize(length * 4);
 	}
 
 	unsigned char* ptrIn = (unsigned char*)pSampleBuffer;

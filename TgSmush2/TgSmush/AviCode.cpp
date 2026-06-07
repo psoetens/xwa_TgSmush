@@ -55,6 +55,17 @@ int InitAvi(LPCTSTR szFile)
 	HRESULT	hr;
 	PAVIFILE	pfile;
 
+	// The AVIFile API requires AVIFileInit before AVIFileOpen. Do not rely on
+	// the host process having called it (it has not in every environment;
+	// without it AVIFileOpen fails and the XCR path silently plays nothing).
+	static bool avifileInitialized = false;
+
+	if (!avifileInitialized)
+	{
+		AVIFileInit();
+		avifileInitialized = true;
+	}
+
 	hr = AVIFileOpen(&pfile, szFile, 0, 0L);
 
 	if (hr != 0)
