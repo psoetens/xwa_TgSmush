@@ -17,6 +17,11 @@
 #include <mferror.h>
 #include <evr.h>
 
+// MSVC CRT debug assert; no-op in release builds and on toolchains without it.
+#ifndef _ASSERTE
+#define _ASSERTE(expr) ((void)0)
+#endif
+
 template <class T> void SafeRelease(T **ppT)
 {
 	if (*ppT)
@@ -27,6 +32,10 @@ template <class T> void SafeRelease(T **ppT)
 }
 
 const UINT WM_APP_PLAYER_EVENT = WM_APP + 1;
+
+// The playback window, for the optional GDI software present
+// (see Config::MFSoftwarePresent). Defined in mfplayer.player.cpp.
+extern HWND g_mfVideoWindow;
 
 // WPARAM = IMFMediaEvent*, WPARAM = MediaEventType
 

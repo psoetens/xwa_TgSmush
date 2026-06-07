@@ -22,6 +22,14 @@ enum PlayerType
 	PlayerType_Unknown = -1
 };
 
+// Portable file-existence check. MSVC's std::ifstream(std::wstring) overload
+// is a non-standard extension that does not exist in other standard libraries.
+static bool FileExists(const std::wstring& path)
+{
+	DWORD attributes = GetFileAttributesW(path.c_str());
+	return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
 int g_PlayerType;
 int g_Volume;
 void* g_Hwnd;
@@ -91,12 +99,59 @@ int SmushPlay(
 	std::wstringstream path;
 	std::string pathString;
 
+	// Optional backend override from TgSmush.cfg (ForceBackend = xcr|dshow|mf|orig).
+	// The forced backend is used only when a file it can play is present.
+	const std::string& forced = g_config.ForceBackend;
+
+	if (!forced.empty())
+	{
+		if (forced == "xcr" || forced == "dshow")
+		{
+			path.str(L"");
+			path << baseFileName.c_str() << ".avi";
+
+			if (FileExists(path.str()))
+			{
+				g_PlayerType = forced == "xcr" ? PlayerType_Xcr : PlayerType_DShow;
+			}
+			else if (forced == "dshow")
+			{
+				path.str(L"");
+				path << baseFileName.c_str() << ".wmv";
+
+				if (FileExists(path.str()))
+				{
+					g_PlayerType = PlayerType_DShow;
+				}
+			}
+		}
+		else if (forced == "mf")
+		{
+			path.str(L"");
+			path << baseFileName.c_str() << ".mp4";
+
+			if (FileExists(path.str()))
+			{
+				g_PlayerType = PlayerType_MF;
+			}
+		}
+		else if (forced == "orig")
+		{
+			pathString = baseFileName + ".znm";
+
+			if (std::ifstream(pathString))
+			{
+				g_PlayerType = PlayerType_SmushOrig;
+			}
+		}
+	}
+
 	if (g_PlayerType == PlayerType_Unknown)
 	{
 		path.str(L"");
 		path << baseFileName.c_str() << ".avi";
 
-		if (std::ifstream(path.str()))
+		if (FileExists(path.str()))
 		{
 			SIZE size = GetVideoSize(path.str());
 
@@ -116,7 +171,7 @@ int SmushPlay(
 		path.str(L"");
 		path << baseFileName.c_str() << ".wmv";
 
-		if (std::ifstream(path.str()))
+		if (FileExists(path.str()))
 		{
 			g_PlayerType = PlayerType_DShow;
 		}
@@ -127,7 +182,7 @@ int SmushPlay(
 		path.str(L"");
 		path << baseFileName.c_str() << ".mp4";
 
-		if (std::ifstream(path.str()))
+		if (FileExists(path.str()))
 		{
 			g_PlayerType = PlayerType_MF;
 		}

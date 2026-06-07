@@ -232,23 +232,40 @@ HRESULT DShowPlayer::CreateVideoRenderer()
 {
 	HRESULT hr = E_FAIL;
 
-	enum { Try_EVR, Try_VMR9, Try_VMR7 };
+	// Renderer order is configurable (TgSmush.cfg: DShowRenderers, a
+	// comma-separated list of evr, vmr9, vmr7; default "evr,vmr9,vmr7").
+	// Useful where a renderer connects successfully but does not actually
+	// present frames (e.g. EVR under Wine).
+	std::string renderers = g_config.DShowRenderers;
+	size_t start = 0;
 
-	for (DWORD i = Try_EVR; i <= Try_VMR7; i++)
+	while (start <= renderers.length())
 	{
-		switch (i)
+		size_t end = renderers.find(',', start);
+
+		if (end == std::string::npos)
 		{
-		case Try_EVR:
+			end = renderers.length();
+		}
+
+		std::string name = renderers.substr(start, end - start);
+		start = end + 1;
+
+		if (name == "evr")
+		{
 			m_pVideo = std::make_unique<CEVR>();
-			break;
-
-		case Try_VMR9:
+		}
+		else if (name == "vmr9")
+		{
 			m_pVideo = std::make_unique<CVMR9>();
-			break;
-
-		case Try_VMR7:
+		}
+		else if (name == "vmr7")
+		{
 			m_pVideo = std::make_unique<CVMR7>();
-			break;
+		}
+		else
+		{
+			continue;
 		}
 
 		if (m_pVideo == nullptr)

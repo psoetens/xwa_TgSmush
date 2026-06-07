@@ -20,6 +20,10 @@ static int g_videoFrameIndex = -1;
 static int g_videoWidth = 0;
 static int g_videoHeight = 0;
 
+// The playback window, for the optional GDI software present
+// (see Config::MFSoftwarePresent). Set by mfplayer.cpp's PlayVideo.
+HWND g_mfVideoWindow = nullptr;
+
 class SampleGrabberCB : public IMFSampleGrabberSinkCallback
 {
 private:
@@ -146,6 +150,26 @@ STDMETHODIMP SampleGrabberCB::OnProcessSample(REFGUID guidMajorMediaType, DWORD 
 
 	g_videoFrameIndex++;
 
+#ifdef TGS_PERF
+	// [TGS-PERF] frame-timing instrumentation (opt-in, -DTGS_PERF):
+	// wall fps, MF-timestamp fps, and per-stage ms (convert / GDI blit /
+	// UpdateOverlayDisplay / inter-sample gap), reported every 30 frames via
+	// OutputDebugString -> WINEDEBUG=+debugstr.
+	static LARGE_INTEGER s_perfFreq = {};
+	static LARGE_INTEGER s_lastArrive = {};
+	static LONGLONG s_tsAtWindowStart = 0;
+	static LARGE_INTEGER s_wallAtWindowStart = {};
+	static double s_accConv = 0.0, s_accBlit = 0.0, s_accOvl = 0.0, s_accGap = 0.0;
+	static int s_perfN = 0;
+	if (!s_perfFreq.QuadPart) QueryPerformanceFrequency(&s_perfFreq);
+	LARGE_INTEGER tArrive, tA, tB;
+	QueryPerformanceCounter(&tArrive);
+	if (s_lastArrive.QuadPart)
+		s_accGap += (tArrive.QuadPart - s_lastArrive.QuadPart) * 1000.0 / s_perfFreq.QuadPart;
+	s_lastArrive = tArrive;
+	if (s_perfN == 0) { s_tsAtWindowStart = llSampleTime; s_wallAtWindowStart = tArrive; }
+#endif
+
 	// Display information about the sample.
 	//OutputDebugString((L"Sample: start = " + std::to_wstring(llSampleTime) + L", duration = " + std::to_wstring(llSampleDuration) + L", bytes = " + std::to_wstring(dwSampleSize)).c_str());
 
@@ -155,6 +179,10 @@ STDMETHODIMP SampleGrabberCB::OnProcessSample(REFGUID guidMajorMediaType, DWORD 
 	{
 		s_colors.resize(length * 4);
 	}
+
+#ifdef TGS_PERF
+	QueryPerformanceCounter(&tA);
+#endif
 
 	unsigned char* ptrIn = (unsigned char*)pSampleBuffer;
 	unsigned char* ptrOut = (unsigned char*)s_colors.data();
@@ -181,6 +209,11 @@ STDMETHODIMP SampleGrabberCB::OnProcessSample(REFGUID guidMajorMediaType, DWORD 
 		ptrOut += 8;
 	}
 
+#ifdef TGS_PERF
+	QueryPerformanceCounter(&tB);
+	s_accConv += (tB.QuadPart - tA.QuadPart) * 1000.0 / s_perfFreq.QuadPart;
+#endif
+
 	auto sharedMem = GetTgSmushVideoSharedMem();
 
 	if (sharedMem)
@@ -194,14 +227,105 @@ STDMETHODIMP SampleGrabberCB::OnProcessSample(REFGUID guidMajorMediaType, DWORD 
 
 	//saveSurface(L"video", s_colors.data(), g_videoWidth, g_videoHeight);
 
+	// Optional software present: blit the converted BGRA frame onto the
+	// playback window with GDI. For systems where the EVR sink connects but
+	// does not actually present frames (e.g. Wine).
+#ifdef TGS_PERF
+	QueryPerformanceCounter(&tA);
+#endif
+
+	if (g_config.MFSoftwarePresent && g_mfVideoWindow && g_videoWidth > 0 && g_videoHeight > 0)
+	{
+		HDC hdc = GetDC(g_mfVideoWindow);
+
+		if (hdc)
+		{
+			RECT client;
+			GetClientRect(g_mfVideoWindow, &client);
+
+			int destWidth = client.right - client.left;
+			int destHeight = client.bottom - client.top;
+			int destX = 0;
+			int destY = 0;
+
+			if (g_config.AspectRatioPreserved && destWidth > 0 && destHeight > 0)
+			{
+				int scaledHeight = destWidth * g_videoHeight / g_videoWidth;
+
+				if (scaledHeight <= destHeight)
+				{
+					destY = (destHeight - scaledHeight) / 2;
+					destHeight = scaledHeight;
+				}
+				else
+				{
+					int scaledWidth = destHeight * g_videoWidth / g_videoHeight;
+					destX = (destWidth - scaledWidth) / 2;
+					destWidth = scaledWidth;
+				}
+			}
+
+			BITMAPINFO bmi{};
+			bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+			bmi.bmiHeader.biWidth = g_videoWidth;
+			bmi.bmiHeader.biHeight = -(int)g_videoHeight; // top-down
+			bmi.bmiHeader.biPlanes = 1;
+			bmi.bmiHeader.biBitCount = 32;
+			bmi.bmiHeader.biCompression = BI_RGB;
+
+			SetStretchBltMode(hdc, COLORONCOLOR);
+			StretchDIBits(hdc,
+				destX, destY, destWidth, destHeight,
+				0, 0, g_videoWidth, g_videoHeight,
+				s_colors.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+
+			ReleaseDC(g_mfVideoWindow, hdc);
+		}
+	}
+
+#ifdef TGS_PERF
+	QueryPerformanceCounter(&tB);
+	s_accBlit += (tB.QuadPart - tA.QuadPart) * 1000.0 / s_perfFreq.QuadPart;
+#endif
+
 	LPDIRECTDRAWSURFACE XwaPrimarySurface = *(LPDIRECTDRAWSURFACE*)(0x09F60E0 + 0x0F52);
 
 	if (XwaPrimarySurface)
 	{
 		//OutputDebugString(L"XwaPrimarySurface->UpdateOverlayDisplay called");
 
+#ifdef TGS_PERF
+		QueryPerformanceCounter(&tA);
+#endif
 		XwaPrimarySurface->UpdateOverlayDisplay(0);
+#ifdef TGS_PERF
+		QueryPerformanceCounter(&tB);
+		s_accOvl += (tB.QuadPart - tA.QuadPart) * 1000.0 / s_perfFreq.QuadPart;
+#endif
 	}
+
+#ifdef TGS_PERF
+	// [TGS-PERF] window report every 30 frames
+	if (++s_perfN >= 30)
+	{
+		LARGE_INTEGER tNow;
+		QueryPerformanceCounter(&tNow);
+		double wallSec = (tNow.QuadPart - s_wallAtWindowStart.QuadPart) / (double)s_perfFreq.QuadPart;
+		double tsSec = (llSampleTime - s_tsAtWindowStart) / 10000000.0; // MF ts: 100ns units
+		char buf[256];
+		sprintf_s(buf, sizeof(buf),
+			"[TGS-PERF] f=%d wallFps=%.1f mfTsFps=%.1f conv=%.1fms blit=%.1fms ovl=%.1fms gap=%.1fms (%dx%d)",
+			g_videoFrameIndex,
+			(wallSec > 0) ? s_perfN / wallSec : 0.0,
+			(tsSec > 0) ? (s_perfN - 1) / tsSec : 0.0,
+			s_accConv / s_perfN, s_accBlit / s_perfN, s_accOvl / s_perfN,
+			s_accGap / (s_perfN - 1),
+			(int)g_videoWidth, (int)g_videoHeight);
+		OutputDebugStringA(buf);
+		s_perfN = 0;
+		s_accConv = s_accBlit = s_accOvl = s_accGap = 0.0;
+	}
+#endif
 
 	return S_OK;
 }
@@ -1094,11 +1218,14 @@ HRESULT CreateMediaSinkActivateCallback(
 			UINT32 numerator;
 			UINT32 denominator;
 			MFGetAttributeRatio(pType, MF_MT_PIXEL_ASPECT_RATIO, &numerator, &denominator);
-			//MFSetAttributeRatio(pVideoOutType, MF_MT_PIXEL_ASPECT_RATIO, numerator, denominator);
+			MFSetAttributeRatio(pVideoOutType, MF_MT_PIXEL_ASPECT_RATIO, numerator, denominator);
 			UINT32 width;
 			UINT32 height;
 			MFGetAttributeSize(pType, MF_MT_FRAME_SIZE, &width, &height);
-			//MFSetAttributeSize(pVideoOutType, MF_MT_FRAME_SIZE, width, height);
+			// A complete media type (incl. frame size) is required by stricter
+			// topology resolvers (e.g. Wine's); Windows' loader tolerates the
+			// omission but also accepts the explicit size.
+			MFSetAttributeSize(pVideoOutType, MF_MT_FRAME_SIZE, width, height);
 
 			g_videoFrameIndex = -1;
 			g_videoWidth = width;
@@ -1331,43 +1458,77 @@ HRESULT CreatePlaybackTopology(
 			hr = GetVideoStreamDescriptor(pPD, cSourceStreams, &pVideoSD);
 		}
 
-		if (SUCCEEDED(hr))
+		// Software-present mode: build the video branch as source -> sample
+		// grabber ONLY (no EVR, no TEE). Wine's media session fails to resolve
+		// sample flow through an MF_TOPOLOGY_TEE_NODE
+		// (session_request_sample -> E_INVALIDARG), which starves the grabber
+		// and leaves video black. A single grabber sink resolves cleanly (the
+		// audio branch, also TEE-less, works). Frames are then presented with
+		// GDI from SampleGrabberCB::OnProcessSample -- or, with MFD3DPresent=1
+		// (plan magical-jumping-pascal B1), by ddraw_effects through the DXVK
+		// swapchain (shared-mem frames + UpdateOverlayDisplay).
+		if (g_config.MFSoftwarePresent || g_config.MFD3DPresent)
 		{
-			hr = CreateMediaSinkActivate(pVideoSD, hVideoWnd, &pSinkActivate);
+			if (SUCCEEDED(hr))
+			{
+				hr = CreateMediaSinkActivateCallback(pVideoSD, hVideoWnd, &pCallbackSinkActivate);
+			}
+
+			if (SUCCEEDED(hr))
+			{
+				hr = AddSourceNode(pTopology, pSource, pPD, pVideoSD, &pSourceNode);
+			}
+
+			if (SUCCEEDED(hr))
+			{
+				hr = AddOutputNode(pTopology, pCallbackSinkActivate, 0, &pCallbackOutputNode);
+			}
+
+			if (SUCCEEDED(hr))
+			{
+				hr = pSourceNode->ConnectOutput(0, pCallbackOutputNode, 0);
+			}
 		}
-
-		if (SUCCEEDED(hr))
+		else
 		{
-			hr = CreateMediaSinkActivateCallback(pVideoSD, hVideoWnd, &pCallbackSinkActivate);
-		}
+			if (SUCCEEDED(hr))
+			{
+				hr = CreateMediaSinkActivate(pVideoSD, hVideoWnd, &pSinkActivate);
+			}
 
-		if (SUCCEEDED(hr))
-		{
-			hr = AddSourceNode(pTopology, pSource, pPD, pVideoSD, &pSourceNode);
-		}
+			if (SUCCEEDED(hr))
+			{
+				hr = CreateMediaSinkActivateCallback(pVideoSD, hVideoWnd, &pCallbackSinkActivate);
+			}
 
-		if (SUCCEEDED(hr))
-		{
-			hr = AddOutputNode(pTopology, pSinkActivate, 0, &pOutputNode);
-		}
+			if (SUCCEEDED(hr))
+			{
+				hr = AddSourceNode(pTopology, pSource, pPD, pVideoSD, &pSourceNode);
+			}
 
-		if (SUCCEEDED(hr))
-		{
-			hr = AddOutputNode(pTopology, pCallbackSinkActivate, 0, &pCallbackOutputNode);
-		}
+			if (SUCCEEDED(hr))
+			{
+				hr = AddOutputNode(pTopology, pSinkActivate, 0, &pOutputNode);
+			}
 
-		if (SUCCEEDED(hr))
-		{
-			hr = MFCreateTopologyNode(MF_TOPOLOGY_TEE_NODE, &pTeeOutputNode);
-		}
+			if (SUCCEEDED(hr))
+			{
+				hr = AddOutputNode(pTopology, pCallbackSinkActivate, 0, &pCallbackOutputNode);
+			}
 
-		if (SUCCEEDED(hr))
-		{
-			//pSourceNode->ConnectOutput(0, pOutputNode, 0);
+			if (SUCCEEDED(hr))
+			{
+				hr = MFCreateTopologyNode(MF_TOPOLOGY_TEE_NODE, &pTeeOutputNode);
+			}
 
-			pSourceNode->ConnectOutput(0, pTeeOutputNode, 0);
-			pTeeOutputNode->ConnectOutput(0, pOutputNode, 0);
-			pTeeOutputNode->ConnectOutput(1, pCallbackOutputNode, 0);
+			if (SUCCEEDED(hr))
+			{
+				//pSourceNode->ConnectOutput(0, pOutputNode, 0);
+
+				pSourceNode->ConnectOutput(0, pTeeOutputNode, 0);
+				pTeeOutputNode->ConnectOutput(0, pOutputNode, 0);
+				pTeeOutputNode->ConnectOutput(1, pCallbackOutputNode, 0);
+			}
 		}
 
 		SafeRelease(&pVideoSD);

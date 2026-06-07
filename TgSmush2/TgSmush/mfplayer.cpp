@@ -4,8 +4,23 @@
 #include "common.h"
 #include "mfplayer.h"
 #include "mfplayer.player.h"
+#include "SharedMem.h"
 #include <errors.h>
-#include <comdef.h>
+
+// Portable replacement for _com_error(hr).ErrorMessage() (comdef.h is
+// MSVC-specific); also usable where __FUNCTIONW__ is unavailable.
+static std::wstring HResultMessage(HRESULT hr)
+{
+	wchar_t buffer[256]{};
+
+	if (!FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+		nullptr, hr, 0, buffer, ARRAYSIZE(buffer) - 1, nullptr))
+	{
+		wcscpy_s(buffer, L"Unknown error");
+	}
+
+	return buffer;
+}
 
 namespace
 {
@@ -48,10 +63,20 @@ namespace
 			return E_FAIL;
 		}
 
-		SetForegroundWindow(g_hwnd);
-		SetFocus(g_hwnd);
+		// D3D-present mode (MFD3DPresent=1): the frame is presented through
+		// the game's swapchain, so the video window stays hidden and must not
+		// steal foreground/focus. In every other mode (stock default
+		// included) keep the original behavior: take focus so the window
+		// receives WM_KEYDOWN for skipping.
+		if (!g_config.MFD3DPresent)
+		{
+			SetForegroundWindow(g_hwnd);
+			SetFocus(g_hwnd);
+		}
 
 		while (ShowCursor(FALSE) >= 0);
+
+		g_mfVideoWindow = g_hwnd;
 
 		g_pPlayer->OpenURL(filename.c_str());
 
@@ -65,10 +90,25 @@ namespace
 		}
 
 		// Clean up.
+		g_mfVideoWindow = nullptr;
+
 		if (g_pPlayer)
 		{
 			g_pPlayer->Shutdown();
 			SafeRelease(&g_pPlayer);
+		}
+
+		// Belt-and-braces: the shared-mem "movie playing" flag is normally
+		// cleared by SampleGrabberCB::OnShutdown, but that is an MF callback
+		// the session is not guaranteed to deliver (wine-staging mfplat does
+		// not; observed as a permanently frozen last frame, since ddraw drops
+		// every Flip while videoFrameIndex > 0). Reset it unconditionally on
+		// every PlayVideo exit.
+		auto sharedMem = GetTgSmushVideoSharedMem();
+
+		if (sharedMem)
+		{
+			sharedMem->videoFrameIndex = -1;
 		}
 
 		DestroyWindow(g_hwnd);
@@ -115,7 +155,8 @@ namespace
 			return FALSE;
 		}
 
-		ShowWindow(g_hwnd, SW_NORMAL);
+		// Hidden only in D3D-present mode; stock default stays SW_NORMAL.
+		ShowWindow(g_hwnd, g_config.MFD3DPresent ? SW_HIDE : SW_NORMAL);
 		UpdateWindow(g_hwnd);
 
 		return TRUE;
@@ -158,6 +199,35 @@ namespace
 			}
 			break;
 
+		case WM_TIMER:
+		{
+			// Hidden-window (D3D-present) mode: poll the skip keys globally.
+			if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) ||
+				(GetAsyncKeyState(VK_SPACE) & 0x8000) ||
+				(GetAsyncKeyState(VK_RETURN) & 0x8000) ||
+				(GetAsyncKeyState(VK_BACK) & 0x8000))
+			{
+				g_continuePlayback = false;
+				g_userInterrupted = true;
+			}
+			// Mouse skip (original behavior was WM_LBUTTONDOWN on the
+			// visible window): edge-triggered so a button already held when
+			// the movie starts doesn't skip instantly.
+			{
+				static bool s_prevLb = true, s_prevRb = true;
+				bool lb = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+				bool rb = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+				if ((lb && !s_prevLb) || (rb && !s_prevRb))
+				{
+					g_continuePlayback = false;
+					g_userInterrupted = true;
+				}
+				s_prevLb = lb;
+				s_prevRb = rb;
+			}
+			return 0;
+		}
+
 		case WM_LBUTTONDOWN:
 		case WM_RBUTTONDOWN:
 			g_continuePlayback = false;
@@ -182,7 +252,14 @@ namespace
 			UpdateUI(hwnd, Closed);
 			UpdateUI(hwnd, OpenPending);
 
-			ShowWindow(hwnd, SW_NORMAL);
+			// Hidden only in D3D-present mode; stock default stays SW_NORMAL.
+			ShowWindow(hwnd, g_config.MFD3DPresent ? SW_HIDE : SW_NORMAL);
+
+			// Hidden-window (D3D-present) mode gets no WM_KEYDOWN (the game
+			// window keeps focus) -- poll the skip keys instead. All other
+			// modes keep the stock focused-window WM_KEYDOWN skip path.
+			if (g_config.MFD3DPresent)
+				SetTimer(hwnd, 1, 50, nullptr);
 
 			return 0;   // Success.
 		}
@@ -293,13 +370,13 @@ namespace
 			if (!messageShown)
 			{
 				wchar_t text[512];
-				wcscpy_s(text, __FUNCTIONW__);
+				wcscpy_s(text, L"TgSmush NotifyError");
 				wcscat_s(text, L"\n");
 				wcscat_s(text, message);
 				wcscat_s(text, L"\n");
-				wcscat_s(text, _com_error(hrErr).ErrorMessage());
+				wcscat_s(text, HResultMessage(hrErr).c_str());
 
-				MessageBox(nullptr, text, __FUNCTIONW__, MB_ICONERROR);
+				MessageBox(nullptr, text, L"TgSmush NotifyError", MB_ICONERROR);
 			}
 
 			messageShown = true;
